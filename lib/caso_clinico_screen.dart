@@ -17,7 +17,8 @@ class CasoClinicoScreen extends StatefulWidget {
   State<CasoClinicoScreen> createState() => _CasoClinicoScreenState();
 }
 
-class _CasoClinicoScreenState extends State<CasoClinicoScreen> {
+class _CasoClinicoScreenState extends State<CasoClinicoScreen>
+    with WidgetsBindingObserver {
   static const Color kProfiteclaBlue = Color(0xFF008AD8);
   static const Color kTextDark = Color(0xFF333333);
   static const Color kTextMuted = Color(0xFF757575);
@@ -76,9 +77,37 @@ class _CasoClinicoScreenState extends State<CasoClinicoScreen> {
   String _errorMessage = '';
   int _loadToken = 0;
 
+  // ---------------------------------------------------------------------------
+  // ANTI-CHEAT (ciclo de vida da app)
+  // ---------------------------------------------------------------------------
+
+  /// Tempo máximo fora da app que ainda é tolerado (ex.: painel de notificações).
+  static const Duration _tolerancia = Duration(seconds: 3);
+
+  /// false: qualquer saída (inactive/hidden/paused) só penaliza se durar
+  ///        mais do que [_tolerancia].
+  /// true:  mais rigoroso. `hidden`/`paused` (home, bloquear ecrã, mudar de
+  ///        separador/janela) penalizam de imediato; só `inactive` tem tolerância.
+  static const bool _penalizarLogoEmSegundoPlano = false;
+
+  /// Caso anulado por saída da app: já não pode ser respondido.
+  bool _penalized = false;
+  String? _penalizedCasoId;
+
+  /// true quando o registo (0 mg) ficou confirmado no Firestore.
+  bool _penaltyPersisted = false;
+  Future<void>? _persistFuture;
+
+  bool _avisoMostrado = false;
+
+  /// Momento em que a app saiu de primeiro plano (só com um caso em andamento).
+  DateTime? _saiuEm;
+  Timer? _graceTimer;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(AudioManager().playCrossfade(AudioManager.clinicalCaseBgm));
     unawaited(_configurarSfx());
     _carregarCurso();
@@ -86,6 +115,13 @@ class _CasoClinicoScreenState extends State<CasoClinicoScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _graceTimer?.cancel();
+    // Se o aluno saiu do ecrã antes de o registo da penalização estar
+    // confirmado (ex.: sem ligação), tenta mais uma vez.
+    if (_penalized && !_penaltyPersisted) {
+      unawaited(_persistirPenalizacao());
+    }
     unawaited(AudioManager().playCrossfade(AudioManager.generalBgm));
     _sfxDisposed = true;
     unawaited(_libertarSfx());
@@ -119,6 +155,182 @@ class _CasoClinicoScreenState extends State<CasoClinicoScreen> {
         await _sfxPlayer.play(AssetSource('sounds/$ficheiro'));
       } catch (_) {}
     }());
+  }
+
+  // ---------------------------------------------------------------------------
+  // ANTI-CHEAT: lógica
+  // ---------------------------------------------------------------------------
+
+  /// true só enquanto há uma questão a ser respondida: nem a carregar, nem já
+  /// submetida/em gravação, nem no ecrã de resultado, nem já penalizada.
+  bool get _casoEmAndamento =>
+      !_isLoading &&
+      !_todosConcluidos &&
+      _errorMessage.isEmpty &&
+      _casoAtual != null &&
+      _opcoesApresentadas.isNotEmpty &&
+      !_hasAnswered &&
+      !_isSavingPoints &&
+      !_penalized;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.paused:
+        _aoSairDaApp(state);
+        break;
+      case AppLifecycleState.resumed:
+        _aoRegressarNaApp();
+        break;
+      case AppLifecycleState.detached:
+        break;
+    }
+  }
+
+  void _aoSairDaApp(AppLifecycleState state) {
+    if (!_casoEmAndamento) return;
+
+    if (_penalizarLogoEmSegundoPlano && state != AppLifecycleState.inactive) {
+      _penalizarCasoAtual();
+      return;
+    }
+
+    // Guarda só o primeiro momento da saída (inactive -> hidden -> paused
+    // são transições da mesma saída).
+    _saiuEm ??= DateTime.now();
+
+    // Se o sistema deixar o timer correr em segundo plano, penaliza logo ao
+    // fim da tolerância; caso contrário, a verificação em `resumed` apanha-o.
+    _graceTimer ??= Timer(_tolerancia, () {
+      _graceTimer = null;
+      if (mounted && _saiuEm != null) _penalizarCasoAtual();
+    });
+  }
+
+  void _aoRegressarNaApp() {
+    final DateTime? saiuEm = _saiuEm;
+    _saiuEm = null;
+    _graceTimer?.cancel();
+    _graceTimer = null;
+
+    if (saiuEm != null && DateTime.now().difference(saiuEm) >= _tolerancia) {
+      _penalizarCasoAtual(); // ignora se já não houver caso em andamento
+    }
+
+    if (_penalized) unawaited(_mostrarAvisoPenalizacao());
+  }
+
+  /// Dispara a penalização UMA única vez. As flags são alteradas de forma
+  /// síncrona (antes de qualquer await), por isso não há dupla execução.
+  void _penalizarCasoAtual() {
+    if (!mounted || !_casoEmAndamento) return;
+
+    _penalizedCasoId = _idDoCaso(_casoAtual!, _casoIndex, _audienceId ?? 0);
+    _penalized = true;
+    _saiuEm = null;
+    _graceTimer?.cancel();
+    _graceTimer = null;
+
+    setState(() => _selectedOptionIndex = null);
+    unawaited(_persistirPenalizacao());
+  }
+
+  /// Regista o caso como jogado com 0 mg (xp inalterado) através do método
+  /// existente do ProgressManager (transação idempotente). Se falhar (sem
+  /// ligação) volta a tentar no dispose do ecrã.
+  Future<void> _persistirPenalizacao() {
+    final String? id = _penalizedCasoId;
+    if (id == null || _penaltyPersisted) return Future<void>.value();
+
+    return _persistFuture ??= () async {
+      try {
+        final RegistoCaso r =
+            await ProgressManager().registarCasoJogado(id, xpGanho: 0);
+        if (r != RegistoCaso.erro) _penaltyPersisted = true;
+      } finally {
+        _persistFuture = null;
+      }
+    }();
+  }
+
+  Future<void> _mostrarAvisoPenalizacao() async {
+    if (_avisoMostrado || !mounted) return;
+    _avisoMostrado = true;
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) {
+        return PopScope(
+          canPop: false,
+          child: AlertDialog(
+            backgroundColor: Colors.white,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(22),
+            ),
+            title: Row(
+              children: [
+                const Icon(Icons.block_rounded, color: kKo, size: 26),
+                const SizedBox(width: 10),
+                const Expanded(
+                  child: Text(
+                    'CASO ANULADO',
+                    style: TextStyle(
+                      color: kKo,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: 0.8,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            content: const Text(
+              'Saíste da app durante o caso. Por regras de avaliação, esta '
+              'questão foi dada como errada (0 mg) e arquivada. '
+              'Já não é possível responder-lhe.',
+              style: TextStyle(
+                color: kTextDark,
+                fontSize: 14.5,
+                height: 1.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            actionsPadding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+            actions: [
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton(
+                  onPressed: () {
+                    Navigator.of(dialogContext).pop();
+                    if (mounted) Navigator.of(context).pop();
+                  },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: _corCurso,
+                    foregroundColor: Colors.white,
+                    elevation: 0,
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                  ),
+                  child: const Text(
+                    'VOLTAR À LEITURA DE QR',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w900,
+                      fontSize: 13,
+                      letterSpacing: 0.8,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
   }
 
   int? _parseAudienceFromQr(String raw) {
@@ -372,14 +584,19 @@ class _CasoClinicoScreenState extends State<CasoClinicoScreen> {
   }
 
   void _select(int index) {
-    if (_hasAnswered || _isSavingPoints) return;
+    if (_penalized || _hasAnswered || _isSavingPoints) return;
     HapticFeedback.selectionClick();
     _playSfx('click.mp3');
     setState(() => _selectedOptionIndex = index);
   }
 
   Future<void> _confirmAnswer() async {
-    if (_selectedOptionIndex == null || _hasAnswered || _isSavingPoints) return;
+    if (_penalized ||
+        _selectedOptionIndex == null ||
+        _hasAnswered ||
+        _isSavingPoints) {
+      return;
+    }
     HapticFeedback.mediumImpact();
 
     final bool isCorrect =
@@ -680,6 +897,7 @@ class _CasoClinicoScreenState extends State<CasoClinicoScreen> {
 
   Widget _buildHeader() {
     final bool podeTrocarCaso = !_isLoading &&
+        !_penalized &&
         !_hasAnswered &&
         !_todosConcluidos &&
         _indicesDisponiveis(excluirAtual: true).isNotEmpty;
@@ -779,6 +997,13 @@ class _CasoClinicoScreenState extends State<CasoClinicoScreen> {
   }
 
   Widget _buildBody() {
+    if (_penalized) {
+      return KeyedSubtree(
+        key: const ValueKey('penalizado'),
+        child: _buildPenalizado(),
+      );
+    }
+
     if (_isLoading) {
       return Center(
         key: const ValueKey('loading'),
@@ -1095,6 +1320,67 @@ class _CasoClinicoScreenState extends State<CasoClinicoScreen> {
               'Cada caso só pode ser jogado uma vez. Lê o QR code de outro curso para continuar.',
               textAlign: TextAlign.center,
               style: const TextStyle(
+                color: kTextDark,
+                fontSize: 14.5,
+                height: 1.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 22),
+            ElevatedButton.icon(
+              onPressed: () => Navigator.pop(context),
+              icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+              label: const Text(
+                'VOLTAR À LEITURA DE QR',
+                style: TextStyle(fontWeight: FontWeight.w900, letterSpacing: 0.8),
+              ),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _corCurso,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(24),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPenalizado() {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: kKo.withValues(alpha: 0.1),
+                border: Border.all(color: kKo.withValues(alpha: 0.35), width: 1.5),
+              ),
+              child: const Icon(Icons.block_rounded, color: kKo, size: 34),
+            ),
+            const SizedBox(height: 16),
+            const Text(
+              'CASO ANULADO',
+              style: TextStyle(
+                color: kKo,
+                fontSize: 16,
+                fontWeight: FontWeight.w900,
+                letterSpacing: 1.0,
+              ),
+            ),
+            const SizedBox(height: 10),
+            const Text(
+              'Saíste da app durante o caso. Por regras de avaliação, esta '
+              'questão foi dada como errada e arquivada.',
+              textAlign: TextAlign.center,
+              style: TextStyle(
                 color: kTextDark,
                 fontSize: 14.5,
                 height: 1.5,
