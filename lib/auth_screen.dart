@@ -213,7 +213,12 @@ class _AuthScreenState extends State<AuthScreen> {
             (data['name'] ?? 'Utente $numeroCompleto').toString();
         await user.updateDisplayName(displayName);
 
-        await ProgressManager().loadUserData(pautaId: docId);
+        // Reutiliza o documento já lido acima (sem segunda leitura ao Firestore).
+        ProgressManager().hydrateUserData(
+          docId,
+          data,
+          fallbackDisplayName: displayName,
+        );
 
         // Pequena celebração: a onda de cristalização percorre o código
         // de barras antes de abrir o menu.
