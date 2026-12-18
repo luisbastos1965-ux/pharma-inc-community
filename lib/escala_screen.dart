@@ -27,6 +27,26 @@ String audienceLabel(dynamic raw) {
   return kAudienceNames[id] ?? 'Sem Curso';
 }
 
+
+/// Linha do ranking (pauta `user_*`) já interpretada a partir do snapshot da coleção.
+class _PlayerEntry {
+  final String docId;
+  final Map<String, dynamic> data;
+  final String name; // já com o sufixo " (Tu)" quando é o utilizador ativo
+  final int xp;
+  final String role;
+  final bool isUser;
+
+  const _PlayerEntry({
+    required this.docId,
+    required this.data,
+    required this.name,
+    required this.xp,
+    required this.role,
+    required this.isUser,
+  });
+}
+
 class EscalaScreen extends StatefulWidget {
   const EscalaScreen({super.key});
 
@@ -43,6 +63,17 @@ class _EscalaScreenState extends State<EscalaScreen>
 
   final List<String> _categories = ['Global', ...kAudienceNames.values];
 
+  /// Único listener da coleção `users`, criado uma só vez.
+  /// (Chamar `.snapshots()` dentro do `build` criaria um Stream novo a cada
+  /// rebuild e o StreamBuilder re-subscrevia de cada vez.)
+  late final Stream<QuerySnapshot<Map<String, dynamic>>> _usersStream =
+      FirebaseFirestore.instance.collection('users').snapshots();
+
+  /// Listener do documento do utilizador, usado apenas como último recurso
+  /// (quando a pauta ativa não aparece no snapshot da coleção).
+  Stream<DocumentSnapshot<Map<String, dynamic>>>? _ownDocStream;
+  String? _ownDocStreamId;
+
   @override
   void initState() {
     super.initState();
@@ -55,7 +86,12 @@ class _EscalaScreenState extends State<EscalaScreen>
       CurvedAnimation(parent: _animController, curve: Curves.easeOutCubic),
     );
     _animController.forward();
-    _resolverPauta();
+
+    // Só recorre ao ProgressManager se a pauta ainda não estiver definida
+    // (o login já fez loadUserData(pautaId: ...) e o estado está em memória).
+    if (_currentPautaId == null || _currentPautaId!.isEmpty) {
+      _resolverPauta();
+    }
   }
 
   Future<void> _resolverPauta() async {
@@ -65,6 +101,7 @@ class _EscalaScreenState extends State<EscalaScreen>
       _currentPautaId = ProgressManager().pautaDocId;
     });
   }
+
 
   @override
   void dispose() {
@@ -278,7 +315,6 @@ class _EscalaScreenState extends State<EscalaScreen>
   Widget build(BuildContext context) {
     final String? activePautaId = _currentPautaId ?? ProgressManager().pautaDocId;
     final int fallbackXP = ProgressManager().currentXP;
-    const String userRole = 'Sem Curso';
 
     return Scaffold(
       backgroundColor: Colors.white,
@@ -368,249 +404,40 @@ class _EscalaScreenState extends State<EscalaScreen>
                   )
                 else
                   const SizedBox(height: 16),
+                // LISTA + BARRA INFERIOR: um único listener alimenta os dois.
                 Expanded(
-                  child: StreamBuilder<QuerySnapshot>(
-                    stream: FirebaseFirestore.instance
-                        .collection('users')
-                        .snapshots(),
+                  child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+                    stream: _usersStream,
                     builder: (context, snapshot) {
-                      if (snapshot.connectionState == ConnectionState.waiting) {
-                        return const Center(
-                          child: CircularProgressIndicator(color: kProfiteclaBlue),
-                        );
-                      }
+                      final List<_PlayerEntry> ranking = snapshot.hasData
+                          ? _computeRanking(snapshot.data!, activePautaId, fallbackXP)
+                          : const <_PlayerEntry>[];
 
-                      if (snapshot.hasError) {
-                        return Center(
-                          child: Text(
-                            'Erro ao carregar escala: ${snapshot.error}',
-                            style: const TextStyle(color: kTextMuted),
-                          ),
-                        );
-                      }
-
-                      List<Map<String, dynamic>> list = [];
-
-                      if (snapshot.hasData) {
-                        for (var doc in snapshot.data!.docs) {
-                          final String docId = doc.id;
-                          // Apenas pautas (user_<número>) entram no ranking; ignora sessões UID
-                          if (!docId.startsWith('user_')) continue;
-
-                          Map<String, dynamic> data = {};
-                          try {
-                            data = doc.data() as Map<String, dynamic>;
-                          } catch (_) {}
-
-                          final bool isCurrentUser = activePautaId != null && docId == activePautaId;
-                          final String name = data['name']?.toString() ?? 'Aluno/a';
-
-                          int xp = 0;
-                          var rawXp = data['xp'];
-                          if (rawXp is int) {
-                            xp = rawXp;
-                          } else if (rawXp != null) {
-                            xp = int.tryParse(rawXp.toString()) ?? (isCurrentUser ? fallbackXP : 0);
-                          } else if (isCurrentUser) {
-                            xp = fallbackXP;
-                          }
-
-                          String role = data['audience'] != null
-                              ? audienceLabel(data['audience'])
-                              : (data['role']?.toString() ?? 'Sem Curso');
-
-                          list.add({
-                            'uid': docId,
-                            'name': isCurrentUser ? '$name (Tu)' : name,
-                            'xp': xp,
-                            'role': role,
-                            'isUser': isCurrentUser,
-                            'capsuleTop': data['capsuleTop'],
-                            'capsuleBottom': data['capsuleBottom'],
-                          });
+                      // Posição global do utilizador (independente do filtro ativo).
+                      int userRank = 99;
+                      _PlayerEntry? ownEntry;
+                      if (activePautaId != null) {
+                        final int idx = ranking.indexWhere((e) => e.isUser);
+                        if (idx >= 0) {
+                          userRank = idx + 1;
+                          ownEntry = ranking[idx];
                         }
                       }
 
-                      list.sort((a, b) {
-                        int valA = a['xp'] as int;
-                        int valB = b['xp'] as int;
-                        return valB.compareTo(valA);
-                      });
-
-                      List<Map<String, dynamic>> filtered = [];
-                      if (_selectedCategory == 'Global') {
-                        filtered = list;
-                      } else {
-                        for (int i = 0; i < list.length; i++) {
-                          if (list[i]['role'] == _selectedCategory) {
-                            filtered.add(list[i]);
-                          }
-                        }
-                      }
-
-                      if (filtered.isEmpty) {
-                        return const Center(
-                          child: Text(
-                            'Ainda não há pontuações nesta categoria.',
-                            style: TextStyle(
-                              color: kTextMuted,
-                              fontSize: 13,
-                            ),
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(child: _buildRankingList(snapshot, ranking)),
+                          _buildBottomBar(
+                            userRank: userRank,
+                            ownEntry: ownEntry,
+                            activePautaId: activePautaId,
+                            hasSnapshot: snapshot.hasData,
+                            fallbackXP: fallbackXP,
                           ),
-                        );
-                      }
-
-                      return FadeTransition(
-                        opacity: _fadeAnim,
-                        child: ListView.builder(
-                          physics: const BouncingScrollPhysics(),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 24.0,
-                            vertical: 8.0,
-                          ),
-                          itemCount: filtered.length,
-                          itemBuilder: (context, index) {
-                            var player = filtered[index];
-                            return Padding(
-                              padding: const EdgeInsets.only(bottom: 12.0),
-                              child: _buildRankCard(
-                                rank: index + 1,
-                                name: player['name'].toString(),
-                                xp: player['xp'] as int,
-                                role: player['role'].toString(),
-                                isUser: player['isUser'] as bool,
-                                capsuleTop: player['capsuleTop'] as int?,
-                                capsuleBottom: player['capsuleBottom'] as int?,
-                              ),
-                            );
-                          },
-                        ),
+                        ],
                       );
                     },
-                  ),
-                ),
-
-                // BARRA INFERIOR (A TUA POSIÇÃO)
-                Container(
-                  padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    border: const Border(
-                      top: BorderSide(color: Color(0xFFE0E0E0)),
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.05),
-                        blurRadius: 20,
-                        offset: const Offset(0, -5),
-                      ),
-                    ],
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        'A TUA POSIÇÃO NO RANKING',
-                        style: TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w900,
-                          color: kProfiteclaBlue,
-                          letterSpacing: 1.5,
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      StreamBuilder<QuerySnapshot>(
-                        stream: FirebaseFirestore.instance
-                            .collection('users')
-                            .snapshots(),
-                        builder: (context, snapshot) {
-                          int userRank = 99;
-                          if (snapshot.hasData && activePautaId != null) {
-                            List<Map<String, dynamic>> checkList = [];
-                            for (var doc in snapshot.data!.docs) {
-                              if (!doc.id.startsWith('user_')) continue;
-
-                              Map<String, dynamic> data = {};
-                              try {
-                                data = doc.data() as Map<String, dynamic>;
-                              } catch (_) {}
-
-                              int xp = 0;
-                              var rawXp = data['xp'];
-                              if (rawXp is int) {
-                                xp = rawXp;
-                              } else if (rawXp != null) {
-                                xp = int.tryParse(rawXp.toString()) ?? 0;
-                              }
-
-                              checkList.add({
-                                'uid': doc.id,
-                                'xp': xp,
-                                'isUser': doc.id == activePautaId,
-                              });
-                            }
-
-                            checkList.sort((a, b) {
-                              int valA = a['xp'] as int;
-                              int valB = b['xp'] as int;
-                              return valB.compareTo(valA);
-                            });
-
-                            for (int i = 0; i < checkList.length; i++) {
-                              if (checkList[i]['isUser'] == true) {
-                                userRank = i + 1;
-                                break;
-                              }
-                            }
-                          }
-
-                          return StreamBuilder<DocumentSnapshot>(
-                            stream: activePautaId != null
-                                ? FirebaseFirestore.instance
-                                    .collection('users')
-                                    .doc(activePautaId)
-                                    .snapshots()
-                                : null,
-                            builder: (context, userDocSnapshot) {
-                              String dynamicName = FirebaseAuth.instance.currentUser?.displayName ?? 'Aluno/a';
-                              String dynamicRole = userRole;
-                              int dynamicXP = fallbackXP;
-                              Map<String, dynamic>? userData;
-
-                              if (userDocSnapshot.hasData &&
-                                  userDocSnapshot.data != null &&
-                                  userDocSnapshot.data!.exists) {
-                                userData = userDocSnapshot.data!.data()
-                                    as Map<String, dynamic>?;
-                                if (userData != null) {
-                                  if (userData['name'] != null) {
-                                    dynamicName = userData['name'].toString();
-                                  }
-                                  if (userData['xp'] is num) {
-                                    dynamicXP = (userData['xp'] as num).toInt();
-                                  }
-                                  if (userData['audience'] != null) {
-                                    dynamicRole = audienceLabel(userData['audience']);
-                                  } else if (userData['role'] != null) {
-                                    dynamicRole = userData['role'].toString();
-                                  }
-                                }
-                              }
-
-                              return _buildRankCard(
-                                rank: userRank,
-                                name: '$dynamicName (Tu)',
-                                xp: dynamicXP,
-                                role: dynamicRole,
-                                isUser: true,
-                                capsuleTop: userData?['capsuleTop'] as int?,
-                                capsuleBottom: userData?['capsuleBottom'] as int?,
-                              );
-                            },
-                          );
-                        },
-                      ),
-                    ],
                   ),
                 ),
               ],
@@ -620,6 +447,231 @@ class _EscalaScreenState extends State<EscalaScreen>
       ),
     );
   }
+
+  /// Lê o snapshot da coleção, mantém só pautas `user_*` e ordena por xp (desc).
+  List<_PlayerEntry> _computeRanking(
+    QuerySnapshot<Map<String, dynamic>> snapshot,
+    String? activePautaId,
+    int fallbackXP,
+  ) {
+    final List<_PlayerEntry> list = [];
+
+    for (final doc in snapshot.docs) {
+      final String docId = doc.id;
+      // Apenas pautas (user_<número>) entram no ranking; ignora sessões UID
+      if (!docId.startsWith('user_')) continue;
+
+      final Map<String, dynamic> data = doc.data();
+
+      final bool isCurrentUser = activePautaId != null && docId == activePautaId;
+      final String name = data['name']?.toString() ?? 'Aluno/a';
+
+      int xp = 0;
+      final dynamic rawXp = data['xp'];
+      if (rawXp is int) {
+        xp = rawXp;
+      } else if (rawXp != null) {
+        xp = int.tryParse(rawXp.toString()) ?? (isCurrentUser ? fallbackXP : 0);
+      } else if (isCurrentUser) {
+        xp = fallbackXP;
+      }
+
+      final String role = data['audience'] != null
+          ? audienceLabel(data['audience'])
+          : (data['role']?.toString() ?? 'Sem Curso');
+
+      list.add(_PlayerEntry(
+        docId: docId,
+        data: data,
+        name: isCurrentUser ? '$name (Tu)' : name,
+        xp: xp,
+        role: role,
+        isUser: isCurrentUser,
+      ));
+    }
+
+    list.sort((a, b) => b.xp.compareTo(a.xp));
+    return list;
+  }
+
+  Widget _buildRankingList(
+    AsyncSnapshot<QuerySnapshot<Map<String, dynamic>>> snapshot,
+    List<_PlayerEntry> ranking,
+  ) {
+    if (snapshot.connectionState == ConnectionState.waiting) {
+      return const Center(
+        child: CircularProgressIndicator(color: kProfiteclaBlue),
+      );
+    }
+
+    if (snapshot.hasError) {
+      return Center(
+        child: Text(
+          'Erro ao carregar escala: ${snapshot.error}',
+          style: const TextStyle(color: kTextMuted),
+        ),
+      );
+    }
+
+    final List<_PlayerEntry> filtered = _selectedCategory == 'Global'
+        ? ranking
+        : ranking.where((p) => p.role == _selectedCategory).toList();
+
+    if (filtered.isEmpty) {
+      return const Center(
+        child: Text(
+          'Ainda não há pontuações nesta categoria.',
+          style: TextStyle(
+            color: kTextMuted,
+            fontSize: 13,
+          ),
+        ),
+      );
+    }
+
+    return FadeTransition(
+      opacity: _fadeAnim,
+      child: ListView.builder(
+        physics: const BouncingScrollPhysics(),
+        padding: const EdgeInsets.symmetric(
+          horizontal: 24.0,
+          vertical: 8.0,
+        ),
+        itemCount: filtered.length,
+        itemBuilder: (context, index) {
+          final _PlayerEntry player = filtered[index];
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 12.0),
+            child: _buildRankCard(
+              rank: index + 1,
+              name: player.name,
+              xp: player.xp,
+              role: player.role,
+              isUser: player.isUser,
+              capsuleTop: player.data['capsuleTop'] as int?,
+              capsuleBottom: player.data['capsuleBottom'] as int?,
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  // BARRA INFERIOR (A TUA POSIÇÃO)
+  Widget _buildBottomBar({
+    required int userRank,
+    required _PlayerEntry? ownEntry,
+    required String? activePautaId,
+    required bool hasSnapshot,
+    required int fallbackXP,
+  }) {
+    final Widget ownCard;
+    if (ownEntry != null) {
+      // Caso normal: os dados vêm do mesmo snapshot da lista (já inclui escritas locais).
+      ownCard = _buildOwnCard(
+        userData: ownEntry.data,
+        rank: userRank,
+        fallbackXP: fallbackXP,
+      );
+    } else if (hasSnapshot && activePautaId != null) {
+      // Último recurso: a pauta ativa não está na lista (ex.: id sem prefixo user_).
+      ownCard = StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+        stream: _ownDocStreamFor(activePautaId),
+        builder: (context, docSnap) {
+          final Map<String, dynamic>? data =
+              (docSnap.hasData && docSnap.data!.exists) ? docSnap.data!.data() : null;
+          return _buildOwnCard(
+            userData: data,
+            rank: userRank,
+            fallbackXP: fallbackXP,
+          );
+        },
+      );
+    } else {
+      ownCard = _buildOwnCard(
+        userData: null,
+        rank: userRank,
+        fallbackXP: fallbackXP,
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        border: const Border(
+          top: BorderSide(color: Color(0xFFE0E0E0)),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.05),
+            blurRadius: 20,
+            offset: const Offset(0, -5),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'A TUA POSIÇÃO NO RANKING',
+            style: TextStyle(
+              fontSize: 10,
+              fontWeight: FontWeight.w900,
+              color: kProfiteclaBlue,
+              letterSpacing: 1.5,
+            ),
+          ),
+          const SizedBox(height: 10),
+          ownCard,
+        ],
+      ),
+    );
+  }
+
+  Stream<DocumentSnapshot<Map<String, dynamic>>> _ownDocStreamFor(String pautaId) {
+    if (_ownDocStream == null || _ownDocStreamId != pautaId) {
+      _ownDocStreamId = pautaId;
+      _ownDocStream =
+          FirebaseFirestore.instance.collection('users').doc(pautaId).snapshots();
+    }
+    return _ownDocStream!;
+  }
+
+  Widget _buildOwnCard({
+    required Map<String, dynamic>? userData,
+    required int rank,
+    required int fallbackXP,
+  }) {
+    String dynamicName = FirebaseAuth.instance.currentUser?.displayName ?? 'Aluno/a';
+    String dynamicRole = 'Sem Curso';
+    int dynamicXP = fallbackXP;
+
+    if (userData != null) {
+      if (userData['name'] != null) {
+        dynamicName = userData['name'].toString();
+      }
+      if (userData['xp'] is num) {
+        dynamicXP = (userData['xp'] as num).toInt();
+      }
+      if (userData['audience'] != null) {
+        dynamicRole = audienceLabel(userData['audience']);
+      } else if (userData['role'] != null) {
+        dynamicRole = userData['role'].toString();
+      }
+    }
+
+    return _buildRankCard(
+      rank: rank,
+      name: '$dynamicName (Tu)',
+      xp: dynamicXP,
+      role: dynamicRole,
+      isUser: true,
+      capsuleTop: userData?['capsuleTop'] as int?,
+      capsuleBottom: userData?['capsuleBottom'] as int?,
+    );
+  }
+
 
   Widget _buildMolecule(Color color, double size) {
     return Transform.rotate(
