@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -27,8 +28,116 @@ String audienceLabel(dynamic raw) {
   return kAudienceNames[id] ?? 'Sem Curso';
 }
 
+int _parseXp(dynamic raw) {
+  if (raw is num) return raw.toInt();
+  if (raw != null) return int.tryParse(raw.toString()) ?? 0;
+  return 0;
+}
 
-/// Linha do ranking (pauta `user_*`) já interpretada a partir da lista lida.
+/// Linha "crua" do ranking (pauta `user_*`), vinda de `ranking/global`
+/// ou da coleção `users`. Ambas partilham o mesmo formato de `data`:
+/// `{ name, xp, audience, capsuleTop, capsuleBottom, ... }`.
+class _RankingRow {
+  final String id;
+  final Map<String, dynamic> data;
+
+  const _RankingRow(this.id, this.data);
+}
+
+/// Repositório do ranking: cache em memória (TTL), cooldown de refresh manual
+/// e deduplicação de pedidos simultâneos.
+///
+/// Origem dos dados (apenas leituras, nenhuma escrita):
+///   1. `ranking/global`  -> 1 leitura (documento agregado com `entries`)
+///   2. `users`           -> fallback (coleção inteira)
+class _RankingRepository {
+  _RankingRepository._();
+  static final _RankingRepository instance = _RankingRepository._();
+
+  static const Duration ttl = Duration(minutes: 5);
+  static const Duration manualCooldown = Duration(seconds: 15);
+
+  List<_RankingRow>? _cache;
+  DateTime? _fetchedAt;
+  DateTime? _lastManualRefresh;
+  Future<List<_RankingRow>>? _inFlight;
+
+  List<_RankingRow>? get cached => _cache;
+
+  bool get _isFresh =>
+      _cache != null &&
+      _fetchedAt != null &&
+      DateTime.now().difference(_fetchedAt!) < ttl;
+
+  /// Tempo que falta até o refresh manual voltar a ser permitido.
+  Duration get cooldownRemaining {
+    final last = _lastManualRefresh;
+    if (last == null) return Duration.zero;
+    final remaining = manualCooldown - DateTime.now().difference(last);
+    return remaining.isNegative ? Duration.zero : remaining;
+  }
+
+  /// Carrega o ranking.
+  /// - Sem [force]: devolve a cache se ainda estiver dentro do TTL.
+  /// - Com [force] (refresh manual): ignora o TTL, mas respeita o cooldown
+  ///   (dentro do cooldown devolve a cache sem ir ao Firestore).
+  Future<List<_RankingRow>> load({bool force = false}) {
+    if (force) {
+      if (cooldownRemaining > Duration.zero && _cache != null) {
+        return Future.value(_cache!);
+      }
+      _lastManualRefresh = DateTime.now();
+    } else if (_isFresh) {
+      return Future.value(_cache!);
+    }
+
+    // Pedidos simultâneos partilham o mesmo Future.
+    return _inFlight ??= _fetchRows().then((rows) {
+      _cache = rows;
+      _fetchedAt = DateTime.now();
+      return rows;
+    }).whenComplete(() {
+      _inFlight = null;
+    });
+  }
+
+  Future<List<_RankingRow>> _fetchRows() async {
+    final db = FirebaseFirestore.instance;
+
+    // 1) Tentativa principal: documento agregado (1 leitura).
+    try {
+      final globalSnap = await db.collection('ranking').doc('global').get();
+      if (globalSnap.exists) {
+        final dynamic rawEntries = globalSnap.data()?['entries'];
+        if (rawEntries is List && rawEntries.isNotEmpty) {
+          final List<_RankingRow> rows = [];
+          for (final dynamic e in rawEntries) {
+            if (e is! Map) continue;
+            final Map<String, dynamic> data = Map<String, dynamic>.from(e);
+            final String id = data['id']?.toString() ?? '';
+            // Apenas pautas (user_<número>) entram no ranking.
+            if (!id.startsWith('user_')) continue;
+            rows.add(_RankingRow(id, data));
+          }
+          if (rows.isNotEmpty) return rows;
+        }
+      }
+    } catch (e) {
+      debugPrint('ranking/global indisponível, a usar fallback: $e');
+    }
+
+    // 2) Fallback: coleção `users`.
+    final snap = await db.collection('users').get();
+    final List<_RankingRow> rows = [];
+    for (final doc in snap.docs) {
+      if (!doc.id.startsWith('user_')) continue;
+      rows.add(_RankingRow(doc.id, doc.data()));
+    }
+    return rows;
+  }
+}
+
+/// Linha do ranking já interpretada (nome com sufixo, xp numérico, curso).
 class _PlayerEntry {
   final String docId;
   final Map<String, dynamic> data;
@@ -47,88 +156,6 @@ class _PlayerEntry {
   });
 }
 
-/// Tempo de vida da lista em cache (entrar/sair da Escala dentro deste período
-/// não volta a ler o Firestore).
-const Duration _kRankingTtl = Duration(minutes: 5);
-
-/// Intervalo mínimo entre atualizações manuais (evita rajadas de ~600 leituras
-/// se vários alunos/pull-to-refresh forem repetidos de seguida).
-const Duration _kManualRefreshCooldown = Duration(seconds: 15);
-
-/// Dados mínimos de uma pauta para o ranking (independentes da origem).
-class _RankingRow {
-  final String docId;
-  final Map<String, dynamic> data;
-  const _RankingRow(this.docId, this.data);
-}
-
-/// Origem única dos dados do ranking, com cache em memória + TTL.
-///
-/// Para passar no futuro a um documento agregado (ex.: `ranking/*`), basta
-/// alterar [_fetchRows]: o resto do ecrã só consome `List<_RankingRow>`.
-class _RankingRepository {
-  static List<_RankingRow>? _rows;
-  static DateTime? _fetchedAt;
-  static Future<List<_RankingRow>>? _inFlight;
-
-  static List<_RankingRow>? get cached => _rows;
-
-  static bool get isFresh {
-    final DateTime? at = _fetchedAt;
-    return _rows != null &&
-        at != null &&
-        DateTime.now().difference(at) < _kRankingTtl;
-  }
-
-  /// Devolve a lista em cache se ainda estiver dentro do TTL (e `force` for
-  /// falso); caso contrário faz UMA leitura ao servidor. Chamadas simultâneas
-  /// partilham a mesma leitura.
-  static Future<List<_RankingRow>> load({bool force = false}) async {
-    if (!force && isFresh) return _rows!;
-    final Future<List<_RankingRow>>? running = _inFlight;
-    if (running != null) return running;
-
-    final Future<List<_RankingRow>> future = _fetchRows();
-    _inFlight = future;
-    try {
-      final List<_RankingRow> rows = await future;
-      _rows = rows;
-      _fetchedAt = DateTime.now();
-      return rows;
-    } finally {
-      _inFlight = null;
-    }
-  }
-
-  /// Leitura pontual da origem atual: coleção `users` (só pautas `user_*`).
-  static Future<List<_RankingRow>> _fetchRows() async {
-    final QuerySnapshot<Map<String, dynamic>> snap =
-        await FirebaseFirestore.instance.collection('users').get();
-
-    final List<_RankingRow> rows = [];
-    for (final doc in snap.docs) {
-      // Apenas pautas (user_<número>) entram no ranking; ignora sessões UID.
-      if (!doc.id.startsWith('user_')) continue;
-      rows.add(_RankingRow(doc.id, doc.data()));
-    }
-    return rows;
-  }
-}
-
-/// Cópia dos dados da pauta com o progresso mais recente do utilizador atual
-/// (vindo do ProgressManager, já atualizado localmente após cada jogo).
-Map<String, dynamic> _mergeOwnProgress(
-  Map<String, dynamic> base,
-  ProgressManager pm,
-) {
-  final Map<String, dynamic> merged = Map<String, dynamic>.from(base);
-  merged['xp'] = pm.currentXP;
-  merged['audience'] = pm.selectedAudience;
-  final String name = pm.playerName.trim();
-  if (name.isNotEmpty) merged['name'] = name;
-  return merged;
-}
-
 class EscalaScreen extends StatefulWidget {
   const EscalaScreen({super.key});
 
@@ -145,11 +172,11 @@ class _EscalaScreenState extends State<EscalaScreen>
 
   final List<String> _categories = ['Global', ...kAudienceNames.values];
 
-  /// Lista lida (cache em memória partilhada, ver [_RankingRepository]).
+  final _RankingRepository _repo = _RankingRepository.instance;
+
   List<_RankingRow>? _rows;
+  bool _loading = true;
   Object? _error;
-  bool _loading = false;
-  DateTime? _lastManualRefresh;
 
   @override
   void initState() {
@@ -164,19 +191,13 @@ class _EscalaScreenState extends State<EscalaScreen>
     );
     _animController.forward();
 
-    // Ranking: usa a cache se ainda estiver válida; senão (re)lê uma vez.
-    // Se existir uma cache expirada, mostra-a enquanto a nova lista chega.
-    _rows = _RankingRepository.cached;
-    if (!_RankingRepository.isFresh) {
-      _loading = true;
-      _runLoad(force: false);
-    }
-
     // Só recorre ao ProgressManager se a pauta ainda não estiver definida
-    // (o login já hidratou o estado em memória com hydrateUserData).
+    // (o login já fez loadUserData(pautaId: ...) e o estado está em memória).
     if (_currentPautaId == null || _currentPautaId!.isEmpty) {
       _resolverPauta();
     }
+
+    _loadRanking();
   }
 
   Future<void> _resolverPauta() async {
@@ -187,45 +208,66 @@ class _EscalaScreenState extends State<EscalaScreen>
     });
   }
 
-
-  Future<void> _runLoad({required bool force}) async {
+  /// Carga normal (respeita o TTL de 5 minutos).
+  Future<void> _loadRanking() async {
+    // Se já há cache, mostra-a de imediato.
+    final cached = _repo.cached;
+    if (cached != null) {
+      _rows = cached;
+      _loading = false;
+    }
     try {
-      final List<_RankingRow> rows = await _RankingRepository.load(force: force);
+      final rows = await _repo.load();
       if (!mounted) return;
       setState(() {
         _rows = rows;
         _error = null;
+        _loading = false;
       });
     } catch (e) {
       if (!mounted) return;
-      if (force) _lastManualRefresh = null; // permite tentar de novo já
-      setState(() => _error = e);
-    } finally {
-      if (mounted) setState(() => _loading = false);
+      setState(() {
+        _error = e;
+        _loading = false;
+      });
     }
   }
 
-  /// Atualização manual (pull-to-refresh / botão): ignora o TTL.
-  Future<void> _refreshManual() async {
-    if (_loading) return;
-    final DateTime? last = _lastManualRefresh;
-    if (last != null && DateTime.now().difference(last) < _kManualRefreshCooldown) {
+  /// Refresh manual (botão ou pull-to-refresh), com cooldown de 15 segundos.
+  Future<void> _manualRefresh() async {
+    final remaining = _repo.cooldownRemaining;
+    if (remaining > Duration.zero && _repo.cached != null) {
+      final secs = remaining.inSeconds + 1;
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text('Aguarda ${secs}s para atualizar novamente.'),
+              duration: const Duration(seconds: 2),
+            ),
+          );
+      }
       return;
     }
-    _lastManualRefresh = DateTime.now();
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
-    await _runLoad(force: true);
-  }
 
-  /// Pauta ativa: a do estado local ou, em alternativa, a do ProgressManager.
-  String? get _activePautaId {
-    final String? local = _currentPautaId;
-    if (local != null && local.isNotEmpty) return local;
-    final String? fromPm = ProgressManager().pautaDocId;
-    return (fromPm != null && fromPm.isNotEmpty) ? fromPm : null;
+    try {
+      final rows = await _repo.load(force: true);
+      if (!mounted) return;
+      setState(() {
+        _rows = rows;
+        _error = null;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      // Mantém a lista atual (se existir) e avisa do erro.
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(content: Text('Não foi possível atualizar o ranking.')),
+        );
+    }
   }
 
   @override
@@ -436,17 +478,36 @@ class _EscalaScreenState extends State<EscalaScreen>
     );
   }
 
+  Widget _buildRefreshButton() {
+    return IconButton(
+      tooltip: 'Atualizar ranking',
+      onPressed: _loading ? null : _manualRefresh,
+      icon: Container(
+        padding: const EdgeInsets.all(8),
+        decoration: BoxDecoration(
+          color: kProfiteclaBlue.withValues(alpha: 0.08),
+          shape: BoxShape.circle,
+          border: Border.all(color: kProfiteclaBlue.withValues(alpha: 0.15)),
+        ),
+        child: const Icon(
+          Icons.refresh_rounded,
+          color: kProfiteclaBlue,
+          size: 20,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final String? activePautaId = _activePautaId;
+    final String? activePautaId = _currentPautaId ?? ProgressManager().pautaDocId;
     final int fallbackXP = ProgressManager().currentXP;
 
-    // Ranking completo a partir de UMA lista (cache) + posição global do
-    // utilizador, independente do filtro ativo.
-    final List<_PlayerEntry> ranking = _rows != null
-        ? _computeRanking(_rows!, activePautaId, fallbackXP)
-        : const <_PlayerEntry>[];
+    final List<_PlayerEntry> ranking = _rows == null
+        ? const <_PlayerEntry>[]
+        : _computeRanking(_rows!, activePautaId, fallbackXP);
 
+    // Posição global do utilizador (independente do filtro ativo).
     int userRank = 99;
     _PlayerEntry? ownEntry;
     if (activePautaId != null) {
@@ -499,35 +560,7 @@ class _EscalaScreenState extends State<EscalaScreen>
                         ),
                       ),
                       const Spacer(),
-                      IconButton(
-                        tooltip: 'Atualizar ranking',
-                        onPressed: _loading ? null : _refreshManual,
-                        icon: Container(
-                          padding: const EdgeInsets.all(8),
-                          decoration: BoxDecoration(
-                            color: kProfiteclaBlue.withValues(alpha: 0.08),
-                            shape: BoxShape.circle,
-                            border: Border.all(color: kProfiteclaBlue.withValues(alpha: 0.15)),
-                          ),
-                          child: _loading
-                              ? const SizedBox(
-                                  width: 20,
-                                  height: 20,
-                                  child: Padding(
-                                    padding: EdgeInsets.all(2),
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                      color: kProfiteclaBlue,
-                                    ),
-                                  ),
-                                )
-                              : const Icon(
-                                  Icons.refresh_rounded,
-                                  color: kProfiteclaBlue,
-                                  size: 20,
-                                ),
-                        ),
-                      ),
+                      _buildRefreshButton(),
                     ],
                   ),
                 ),
@@ -574,7 +607,7 @@ class _EscalaScreenState extends State<EscalaScreen>
                   )
                 else
                   const SizedBox(height: 16),
-                // LISTA + BARRA INFERIOR: ambas derivam da mesma leitura em cache.
+                // LISTA + BARRA INFERIOR: ambas alimentadas pelo mesmo ranking em memória.
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -583,7 +616,6 @@ class _EscalaScreenState extends State<EscalaScreen>
                       _buildBottomBar(
                         userRank: userRank,
                         ownEntry: ownEntry,
-                        activePautaId: activePautaId,
                         fallbackXP: fallbackXP,
                       ),
                     ],
@@ -597,101 +629,92 @@ class _EscalaScreenState extends State<EscalaScreen>
     );
   }
 
-  /// Constrói o ranking completo (pautas `user_*`) ordenado por xp (desc).
-  /// A pauta do utilizador atual é sobreposta com o ProgressManager, para que
-  /// o `mg` acabado de ganhar apareça logo, sem esperar pela próxima leitura.
+  /// Converte as linhas cruas em entradas do ranking, aplica a sobreposição
+  /// local do progresso do utilizador (`_mergeOwnProgress`) e ordena por xp (desc).
   List<_PlayerEntry> _computeRanking(
     List<_RankingRow> rows,
     String? activePautaId,
     int fallbackXP,
   ) {
-    final ProgressManager pm = ProgressManager();
-    final bool overlayOwn = activePautaId != null && pm.pautaDocId == activePautaId;
-    bool ownFound = false;
     final List<_PlayerEntry> list = [];
+    bool ownFound = false;
 
-    void add(String docId, Map<String, dynamic> rawData) {
-      final bool isCurrentUser = activePautaId != null && docId == activePautaId;
+    for (final row in rows) {
+      final bool isCurrentUser = activePautaId != null && row.id == activePautaId;
       if (isCurrentUser) ownFound = true;
-      final Map<String, dynamic> data =
-          (isCurrentUser && overlayOwn) ? _mergeOwnProgress(rawData, pm) : rawData;
 
-      final String name = data['name']?.toString() ?? 'Aluno/a';
+      final Map<String, dynamic> data = isCurrentUser
+          ? _mergeOwnProgress(row.data, fallbackXP)
+          : row.data;
 
-      int xp = 0;
-      final dynamic rawXp = data['xp'];
-      if (rawXp is int) {
-        xp = rawXp;
-      } else if (rawXp != null) {
-        xp = int.tryParse(rawXp.toString()) ?? (isCurrentUser ? fallbackXP : 0);
-      } else if (isCurrentUser) {
-        xp = fallbackXP;
-      }
-
-      final String role = data['audience'] != null
-          ? audienceLabel(data['audience'])
-          : (data['role']?.toString() ?? 'Sem Curso');
-
-      list.add(_PlayerEntry(
-        docId: docId,
-        data: data,
-        name: isCurrentUser ? '$name (Tu)' : name,
-        xp: xp,
-        role: role,
-        isUser: isCurrentUser,
-      ));
+      list.add(_toEntry(row.id, data, isCurrentUser));
     }
 
-    for (final _RankingRow row in rows) {
-      add(row.docId, row.data);
-    }
-
-    // Pauta ativa ainda ausente da lista em cache (ex.: criada depois da última
-    // leitura): entra com os dados locais, sem ler mais nada.
-    if (activePautaId != null &&
-        overlayOwn &&
-        !ownFound &&
-        activePautaId.startsWith('user_')) {
-      add(activePautaId, const <String, dynamic>{});
+    // O agregado pode estar desatualizado (ex.: aluno novo): garante que o
+    // utilizador ativo aparece sempre, com os dados locais.
+    if (!ownFound && activePautaId != null && activePautaId.startsWith('user_')) {
+      final data = _mergeOwnProgress(const <String, dynamic>{}, fallbackXP);
+      list.add(_toEntry(activePautaId, data, true));
     }
 
     list.sort((a, b) => b.xp.compareTo(a.xp));
     return list;
   }
 
-  /// Mensagem centrada que continua a permitir puxar para atualizar.
-  Widget _buildPullToRefreshMessage(Widget message) {
-    return RefreshIndicator(
-      color: kProfiteclaBlue,
-      onRefresh: _refreshManual,
-      child: LayoutBuilder(
-        builder: (context, constraints) => ListView(
-          physics: const AlwaysScrollableScrollPhysics(
-            parent: BouncingScrollPhysics(),
-          ),
-          children: [
-            SizedBox(
-              height: constraints.maxHeight,
-              child: Center(child: message),
-            ),
-          ],
-        ),
-      ),
+  /// Sobrepõe o progresso local (mais recente) aos dados vindos do Firestore/cache.
+  Map<String, dynamic> _mergeOwnProgress(Map<String, dynamic> remote, int localXP) {
+    final Map<String, dynamic> merged = Map<String, dynamic>.from(remote);
+    final int remoteXP = _parseXp(remote['xp']);
+    merged['xp'] = math.max(remoteXP, localXP);
+    if (merged['name'] == null) {
+      merged['name'] = FirebaseAuth.instance.currentUser?.displayName ?? 'Aluno/a';
+    }
+    return merged;
+  }
+
+  _PlayerEntry _toEntry(String id, Map<String, dynamic> data, bool isCurrentUser) {
+    final String name = data['name']?.toString() ?? 'Aluno/a';
+    final String role = data['audience'] != null
+        ? audienceLabel(data['audience'])
+        : (data['role']?.toString() ?? 'Sem Curso');
+
+    return _PlayerEntry(
+      docId: id,
+      data: data,
+      name: isCurrentUser ? '$name (Tu)' : name,
+      xp: _parseXp(data['xp']),
+      role: role,
+      isUser: isCurrentUser,
     );
   }
 
   Widget _buildRankingList(List<_PlayerEntry> ranking) {
-    if (_rows == null) {
-      if (_error != null) {
-        return _buildPullToRefreshMessage(
-          Text(
-            'Erro ao carregar escala: $_error',
-            style: const TextStyle(color: kTextMuted),
-          ),
-        );
-      }
+    if (_loading && _rows == null) {
       return const Center(
         child: CircularProgressIndicator(color: kProfiteclaBlue),
+      );
+    }
+
+    if (_error != null && _rows == null) {
+      return RefreshIndicator(
+        color: kProfiteclaBlue,
+        onRefresh: _manualRefresh,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          children: [
+            const SizedBox(height: 120),
+            Center(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24),
+                child: Text(
+                  'Erro ao carregar escala: $_error',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: kTextMuted),
+                ),
+              ),
+            ),
+          ],
+        ),
       );
     }
 
@@ -700,22 +723,32 @@ class _EscalaScreenState extends State<EscalaScreen>
         : ranking.where((p) => p.role == _selectedCategory).toList();
 
     if (filtered.isEmpty) {
-      return _buildPullToRefreshMessage(
-        const Text(
-          'Ainda não há pontuações nesta categoria.',
-          style: TextStyle(
-            color: kTextMuted,
-            fontSize: 13,
-          ),
+      return RefreshIndicator(
+        color: kProfiteclaBlue,
+        onRefresh: _manualRefresh,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          children: const [
+            SizedBox(height: 120),
+            Center(
+              child: Text(
+                'Ainda não há pontuações nesta categoria.',
+                style: TextStyle(
+                  color: kTextMuted,
+                  fontSize: 13,
+                ),
+              ),
+            ),
+          ],
         ),
       );
     }
 
-    return RefreshIndicator(
-      color: kProfiteclaBlue,
-      onRefresh: _refreshManual,
-      child: FadeTransition(
-        opacity: _fadeAnim,
+    return FadeTransition(
+      opacity: _fadeAnim,
+      child: RefreshIndicator(
+        color: kProfiteclaBlue,
+        onRefresh: _manualRefresh,
         child: ListView.builder(
           physics: const AlwaysScrollableScrollPhysics(
             parent: BouncingScrollPhysics(),
@@ -735,8 +768,8 @@ class _EscalaScreenState extends State<EscalaScreen>
                 xp: player.xp,
                 role: player.role,
                 isUser: player.isUser,
-                capsuleTop: player.data['capsuleTop'] as int?,
-                capsuleBottom: player.data['capsuleBottom'] as int?,
+                capsuleTop: _asInt(player.data['capsuleTop']),
+                capsuleBottom: _asInt(player.data['capsuleBottom']),
               ),
             );
           },
@@ -745,25 +778,19 @@ class _EscalaScreenState extends State<EscalaScreen>
     );
   }
 
+  int? _asInt(dynamic v) {
+    if (v is num) return v.toInt();
+    return null;
+  }
+
   // BARRA INFERIOR (A TUA POSIÇÃO)
   Widget _buildBottomBar({
     required int userRank,
     required _PlayerEntry? ownEntry,
-    required String? activePautaId,
     required int fallbackXP,
   }) {
-    // Caso normal: `ownEntry.data` já traz o progresso mais recente do
-    // ProgressManager (ver _computeRanking). Se a pauta não estiver na lista
-    // (ex.: id sem prefixo user_), usa-se só o ProgressManager — sem listeners.
-    Map<String, dynamic>? ownData = ownEntry?.data;
-    if (ownData == null &&
-        activePautaId != null &&
-        activePautaId == ProgressManager().pautaDocId) {
-      ownData = _mergeOwnProgress(const <String, dynamic>{}, ProgressManager());
-    }
-
     final Widget ownCard = _buildOwnCard(
-      userData: ownData,
+      userData: ownEntry?.data,
       rank: userRank,
       fallbackXP: fallbackXP,
     );
@@ -831,11 +858,10 @@ class _EscalaScreenState extends State<EscalaScreen>
       xp: dynamicXP,
       role: dynamicRole,
       isUser: true,
-      capsuleTop: userData?['capsuleTop'] as int?,
-      capsuleBottom: userData?['capsuleBottom'] as int?,
+      capsuleTop: _asInt(userData?['capsuleTop']),
+      capsuleBottom: _asInt(userData?['capsuleBottom']),
     );
   }
-
 
   Widget _buildMolecule(Color color, double size) {
     return Transform.rotate(
