@@ -131,6 +131,43 @@ class ProgressManager {
     }
   }
 
+  /// Hidrata o estado em memória com os dados da pauta que JÁ foram lidos
+  /// (ex.: no login, onde o `get()` que valida a conta já trouxe o documento).
+  /// Não faz nenhuma leitura ao Firestore. Usar [loadUserData] quando for
+  /// mesmo preciso recarregar do servidor.
+  void hydrateUserData(
+    String pautaId,
+    Map<String, dynamic> data, {
+    String? fallbackDisplayName,
+  }) {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return;
+
+    final id = pautaId.trim();
+    if (id.isEmpty) return;
+
+    // Se mudou a conta autenticada, descarta primeiro o estado anterior.
+    _sincronizarUtilizador(user.uid);
+    pautaDocId = id;
+
+    int asInt(dynamic v, int fallback) {
+      if (v is num) return v.toInt();
+      return int.tryParse(v?.toString() ?? '') ?? fallback;
+    }
+
+    playerName = (data['name'] ??
+            fallbackDisplayName ??
+            user.displayName ??
+            'Utilizador')
+        .toString()
+        .trim();
+    currentXP = asInt(data['xp'], 0);
+    selectedAudience = asInt(data['audience'], 11);
+    casosJogados
+      ..clear()
+      ..addAll(_lerJogados(data));
+  }
+
   /// Volta a ler do Firestore os casos já jogados na pauta (ex.: jogou noutro dispositivo).
   Future<void> refreshCasosJogados() async {
     final user = FirebaseAuth.instance.currentUser;
