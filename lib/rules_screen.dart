@@ -135,6 +135,16 @@ class _RulesScreenState extends State<RulesScreen> with SingleTickerProviderStat
                                     icon: Icons.school_rounded,
                                     accentColor: const Color(0xFF9C27B0), // Roxo
                                   ),
+                                  const SizedBox(height: 20),
+
+                                  // Regra 5 - Anti-Batota
+                                  _buildProtocolCard(
+                                    index: '05',
+                                    title: '5. Anti-Batota (Saída da App)',
+                                    description: 'Durante um caso clínico ainda por responder, não podes sair da app, minimizar o browser, bloquear o ecrã nem mudar de separador ou janela. Se permaneceres fora por mais de 3 segundos, o caso é automaticamente anulado (0 mg) e arquivado nas tuas jogadas, não voltando a aparecer. Depois de submeteres a resposta, podes sair normalmente.',
+                                    icon: Icons.block_rounded,
+                                    accentColor: const Color(0xFFD9383A), // Vermelho de alerta
+                                  ),
                                   const SizedBox(height: 48),
 
                                   // Botão de fechar/entender (Light Mode)
